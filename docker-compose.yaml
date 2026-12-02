@@ -91,6 +91,23 @@ x-airflow-common:
       condition: service_healthy
 
 services:
+  spark:
+    build:
+      context: .
+      dockerfile: spark.dockerfile
+    container_name: e-com_etl-spark
+    restart: unless-stopped
+    command: [ "sleep", "infinity" ]
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-005}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME:-}
+      AWS_REQUEST_CHECKSUM_CALCULATION: ${AWS_REQUEST_CHECKSUM_CALCULATION:-when_required}
+      AWS_RESPONSE_CHECKSUM_VALIDATION: ${AWS_RESPONSE_CHECKSUM_VALIDATION:-when_required}
+    volumes:
+      - ./jobs:/opt/spark/jobs
   postgres:
     image: postgres:13
     environment:
