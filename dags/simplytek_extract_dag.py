@@ -5,12 +5,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import boto3
+import docker
 import requests
-from bs4 import BeautifulSoup
 from airflow.decorators import dag, task
+from airflow.exceptions import AirflowException
+from bs4 import BeautifulSoup
 
 RAW_DIR = Path("/opt/airflow/data/raw")
 BASE_URL = "https://www.simplytek.lk/collections/all"
+SPARK_CONTAINER_NAME = "e-com_etl-spark"
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -19,9 +22,32 @@ HEADERS = {
 }
 
 
+def run_spark_job(script_path: str, run_date: str) -> None:
+    client = docker.from_env()
+    container = client.containers.get(SPARK_CONTAINER_NAME)
+
+    cmd = [
+        "/opt/spark/bin/spark-submit",
+        "--master",
+        "local[*]",
+        script_path,
+        "--date",
+        run_date,
+    ]
+
+    exit_code, output = container.exec_run(cmd)
+    logs = output.decode("utf-8", errors="replace")
+    print(logs)
+
+    if exit_code != 0:
+        raise AirflowException(
+            f"Spark job {script_path} failed for {run_date} with exit code {exit_code}"
+        )
+
+
 @dag(
     dag_id="simplytek_bronze_extract",
-    description="Daily extraction of SimplyTek product catalog into raw JSON",
+    description="Daily SimplyTek Medallion ETL (Bronze JSON -> Silver & Gold Parquet)",
     schedule="@daily",
     start_date=datetime(2026, 11, 1),
     catchup=False,
@@ -30,7 +56,7 @@ HEADERS = {
         "retries": 2,
         "retry_delay": timedelta(minutes=2),
     },
-    tags=["simplytek", "bronze", "extract"],
+    tags=["simplytek", "medallion", "bronze", "silver", "gold"],
 )
 def simplytek_extract_pipeline():
 
@@ -64,7 +90,6 @@ def simplytek_extract_pipeline():
                 stock_el = card.select_one(".product-inventory-notice--text")
                 swatch_els = card.select(".product-card-swatch .visually-hidden")
 
-                # Prefer canonical /products/... URL from data attribute if present
                 href = (
                     compare_el.get("data-product-url")
                     if compare_el and compare_el.get("data-product-url")
@@ -162,8 +187,23 @@ def simplytek_extract_pipeline():
         print(f"Uploaded Bronze snapshot -> {s3_uri}")
         return s3_uri
 
+    @task()
+    def bronze_to_silver(bronze_uri: str, ds: str = None) -> str:
+        print(f"Triggering Silver transformation for {bronze_uri}")
+        run_spark_job("/opt/spark/jobs/bronze_to_silver.py", ds)
+        return ds
+
+    @task()
+    def silver_to_gold(run_date: str) -> str:
+        print(f"Triggering Gold aggregations for {run_date}")
+        run_spark_job("/opt/spark/jobs/silver_to_gold.py", run_date)
+        return run_date
+
     raw_file = scrape_catalog()
     validated_file = validate_raw_output(raw_file)
-    upload_to_s3(validated_file)
+    bronze_uri = upload_to_s3(validated_file)
+    silver_date = bronze_to_silver(bronze_uri)
+    silver_to_gold(silver_date)
+
 
 simplytek_extract_pipeline()
