@@ -6,20 +6,20 @@ from pathlib import Path
 
 import boto3
 import docker
-import requests
 from airflow.decorators import dag, task
 from airflow.exceptions import AirflowException
 from bs4 import BeautifulSoup
+from curl_cffi import requests as curl_requests
 
 RAW_DIR = Path("/opt/airflow/data/raw")
 BASE_URL = "https://www.simplytek.lk/collections/all"
 SPARK_CONTAINER_NAME = "e-com_etl-spark"
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-    )
-}
+
+
+def build_http_session() -> curl_requests.Session:
+    session = curl_requests.Session(impersonate="chrome")
+    session.headers.update({"Referer": "https://www.simplytek.lk/"})
+    return session
 
 
 def run_spark_job(script_path: str, run_date: str) -> None:
@@ -37,7 +37,7 @@ def run_spark_job(script_path: str, run_date: str) -> None:
 
     exit_code, output = container.exec_run(cmd)
     logs = output.decode("utf-8", errors="replace")
-    print(logs)
+    print(logs, flush=True)
 
     if exit_code != 0:
         raise AirflowException(
@@ -53,8 +53,8 @@ def run_spark_job(script_path: str, run_date: str) -> None:
     catchup=False,
     default_args={
         "owner": "pavithra",
-        "retries": 2,
-        "retry_delay": timedelta(minutes=2),
+        "retries": 1,
+        "retry_delay": timedelta(minutes=3),
     },
     tags=["simplytek", "medallion", "bronze", "silver", "gold"],
 )
@@ -64,11 +64,14 @@ def simplytek_extract_pipeline():
     def scrape_catalog(ds: str = None) -> str:
         RAW_DIR.mkdir(parents=True, exist_ok=True)
         products = []
+        session = build_http_session()
 
         # Start with the first 3 pages while testing
         for page in range(1, 4):
             url = f"{BASE_URL}?page={page}"
-            response = requests.get(url, headers=HEADERS, timeout=20)
+            print(f"Requesting page {page}: {url}", flush=True)
+            response = session.get(url, timeout=25)
+            print(f"Page {page} -> HTTP {response.status_code}", flush=True)
             response.raise_for_status()
 
             soup = BeautifulSoup(response.text, "lxml")
@@ -136,13 +139,14 @@ def simplytek_extract_pipeline():
                     }
                 )
 
-            time.sleep(1)
+            if page < 3:
+                time.sleep(5)
 
         output_path = RAW_DIR / f"simplytek_raw_{ds}.json"
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(products, f, indent=2, ensure_ascii=False)
 
-        print(f"Scraped {len(products)} raw product records -> {output_path}")
+        print(f"Scraped {len(products)} raw product records -> {output_path}", flush=True)
         return str(output_path)
 
     @task()
